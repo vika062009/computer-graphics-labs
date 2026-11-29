@@ -14,6 +14,8 @@ layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     vec3 ambient_light;
     uint point_light_count;
     uint spot_light_count;
+    layout(offset = 144) mat4 light_view_projection;
+    layout(offset = 208) mat4 spot_view_projection;
 } scene_uniforms;
 
 layout(std140, set = 1, binding = 0) uniform ModelUniform {
@@ -27,6 +29,9 @@ layout(std140, set = 1, binding = 0) uniform ModelUniform {
 layout(set = 1, binding = 1) uniform sampler2D albedo_map;
 layout(set = 1, binding = 2) uniform sampler2D specular_map;
 layout(set = 1, binding = 3) uniform sampler2D emissive_map;
+
+layout(set = 0, binding = 3) uniform sampler2DShadow sun_shadow_map;
+layout(set = 0, binding = 4) uniform sampler2DShadow spot_shadow_map;
 
 layout(push_constant) uniform TextureEffect {
     uint enabled;
@@ -97,6 +102,38 @@ vec3 sample_albedo(vec2 uv)
     float gain = 0.65 + 0.35 * cos(6.283185 * uv.y - 1.5 * effect.time);
     return color * gain;
 }
+
+float sun_visibility(vec3 world_position)
+{
+    vec4 clip = scene_uniforms.light_view_projection
+              * vec4(world_position, 1.0);
+
+    vec3 ndc = clip.xyz / clip.w;
+
+
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+
+    if (uv.x < 0.0 || uv.x > 1.0 ||
+        uv.y < 0.0 || uv.y > 1.0 ||
+        ndc.z < 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+
+    return texture(sun_shadow_map, vec3(uv, ndc.z));
+}
+
+
+float spot_visibility(vec3 world_position)
+{
+    vec4 clip = scene_uniforms.spot_view_projection * vec4(world_position, 1.0);
+    if (clip.w <= 0.0) return 1.0;
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) ||
+        ndc.z < 0.0 || ndc.z >= 1.0) return 1.0;
+    return texture(spot_shadow_map, vec3(uv, ndc.z));
+}
+
 void main()
 {
     if (model_uniforms.unlit != 0u) {
@@ -114,13 +151,21 @@ void main()
     vec3 ks = texture(specular_map, uv).rgb * model_uniforms.specular;
     vec3 emission = texture(emissive_map, uv).rgb;
 
+    if (effect.enabled == 2u) {
+    albedo = model_uniforms.albedo;
+    ks = vec3(0.0);
+    emission = vec3(0.0);
+    }
+
     vec3 N = safe_normalize(in_world_normal);
     vec3 V = safe_normalize(scene_uniforms.camera_position - in_world_position);
     vec3 result = albedo * scene_uniforms.ambient_light;
 
     vec3 L = safe_normalize(-scene_uniforms.directional_light_direction);
-    result += evaluate_light(N, V, L, albedo, ks,
-                             scene_uniforms.directional_light_color);
+    float visibility = sun_visibility(in_world_position);
+    result += visibility * evaluate_light(
+        N, V, L, albedo, ks, scene_uniforms.directional_light_color
+    );
 
     uint point_count = min(scene_uniforms.point_light_count,
                            uint(point_lights.length()));
@@ -155,6 +200,7 @@ void main()
         }
 
         vec3 radiance = light.color * cone_factor / max(distance_squared, 0.0001);
+        if (i == 0u) radiance *= spot_visibility(in_world_position);
         result += evaluate_light(N, V, spot_L, albedo, ks, radiance);
     }
 
